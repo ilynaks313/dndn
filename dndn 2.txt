@@ -1,0 +1,387 @@
+# --- Filename: app.py ---
+import json
+import random
+import os
+import threading
+import telegram
+import html
+from flask import Flask, render_template_string, request, jsonify
+from telegram.constants import ParseMode
+import asyncio
+
+# --- Configuration & Data Loading ---
+BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', 'YOUR_TELEGRAM_BOT_TOKEN_HERE')
+OWNER_ID = 659937790  # Updated owner ID
+USER_DATA_FILE = "user_data.json"
+SUPPORT_USERNAME = "@sundowneats"
+ANNOUNCEMENTS_CHANNEL_LINK = "https://t.me/sundowneats"
+
+# Load initial data from JSON file
+def load_user_data():
+    try:
+        with open(USER_DATA_FILE, 'r') as f:
+            data = json.load(f)
+            data.setdefault('admins', [OWNER_ID])
+            data.setdefault('workers', [])
+            data.setdefault('active_workers', [])
+            data.setdefault('open_tickets', {})
+            data.setdefault('keys', {})
+            return data
+    except (FileNotFound, json.JSONDecodeError):
+        default_data = {
+            "admins": [OWNER_ID],
+            "workers": [],
+            "active_workers": [],
+            "open_tickets": {},
+            "keys": {}
+        }
+        save_user_data(default_data)
+        return default_data
+
+def save_user_data(data):
+    with open(USER_DATA_FILE, 'w') as f:
+        json.dump(data, f, indent=4)
+
+user_data = load_user_data()
+KEYS = user_data.get('keys', {})
+OPEN_TICKETS = user_data.get('open_tickets', {})
+ADMIN_IDS = set(user_data.get('admins', []))
+WORKER_IDS = set(user_data.get('workers', []))
+
+# --- Flask App Setup ---
+app = Flask(__name__)
+bot = telegram.Bot(token=BOT_TOKEN)
+
+# HTML Content as a Python String
+HTML_CONTENT = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Aufein Eats</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f0f2f5;
+            color: #1a202c;
+            display: flex;
+            justify-content: center;
+            align-items: flex-start;
+            min-height: 100vh;
+            padding: 1rem;
+        }
+    </style>
+</head>
+<body class="bg-gray-100 p-4 min-h-screen flex items-start justify-center">
+
+<div id="app" class="w-full max-w-2xl bg-white p-6 sm:p-8 rounded-2xl shadow-xl space-y-6 md:space-y-8">
+
+    <!-- Key Validation Section -->
+    <div id="key-section" class="flex flex-col items-center text-center space-y-4">
+        <h1 class="text-3xl font-bold text-gray-800">Welcome to Aufein Eats!</h1>
+        <p class="text-gray-600">Please enter your order key to begin. This key determines your maximum cart value.</p>
+        <div class="w-full max-w-sm flex flex-col space-y-4">
+            <input type="text" id="key-input" placeholder="XXXXX-XXXXX"
+                   class="w-full px-4 py-3 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-purple-500 transition-all text-center text-lg placeholder-gray-400">
+            <button id="validate-btn"
+                    class="w-full px-6 py-3 bg-purple-600 text-white font-semibold rounded-xl hover:bg-purple-700 transition-all duration-300 transform hover:scale-105 shadow-lg">
+                Start My Order
+            </button>
+        </div>
+        <p id="key-message" class="text-sm font-medium text-red-600"></p>
+    </div>
+
+    <!-- Order Form Section -->
+    <div id="order-section" class="hidden space-y-6">
+        <h2 class="text-2xl font-bold text-center text-gray-800">Order Details</h2>
+        <div id="form-steps" class="flex flex-col space-y-4">
+            
+            <!-- Step 1: Restaurant -->
+            <div id="step-1" class="space-y-4 p-5 bg-gray-50 rounded-xl shadow-inner">
+                <h3 class="text-lg font-semibold text-gray-700">Step 1: Restaurant Name</h3>
+                <input type="text" id="restaurant-input" placeholder="e.g., Panda Express"
+                       class="w-full px-4 py-3 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-purple-500">
+                <button onclick="nextStep(2)" class="w-full px-6 py-3 bg-purple-600 text-white font-semibold rounded-xl hover:bg-purple-700 transition-all duration-300">Next</button>
+            </div>
+
+            <!-- Step 2: Address -->
+            <div id="step-2" class="space-y-4 p-5 bg-gray-50 rounded-xl shadow-inner hidden">
+                <h3 class="text-lg font-semibold text-gray-700">Step 2: Delivery Address</h3>
+                <textarea id="address-input" rows="3" placeholder="Street, City, State, Zip"
+                          class="w-full px-4 py-3 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-purple-500"></textarea>
+                <button onclick="nextStep(3)" class="w-full px-6 py-3 bg-purple-600 text-white font-semibold rounded-xl hover:bg-purple-700 transition-all duration-300">Next</button>
+            </div>
+
+            <!-- Step 3: Instructions -->
+            <div id="step-3" class="space-y-4 p-5 bg-gray-50 rounded-xl shadow-inner hidden">
+                <h3 class="text-lg font-semibold text-gray-700">Step 3: Special Instructions</h3>
+                <textarea id="instructions-input" rows="3" placeholder="e.g., Gate code, allergies"
+                          class="w-full px-4 py-3 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-purple-500"></textarea>
+                <button onclick="nextStep(4)" class="w-full px-6 py-3 bg-purple-600 text-white font-semibold rounded-xl hover:bg-purple-700 transition-all duration-300">Next</button>
+            </div>
+            
+            <!-- Step 4: Total & Photo -->
+            <div id="step-4" class="space-y-4 p-5 bg-gray-50 rounded-xl shadow-inner hidden">
+                <h3 class="text-lg font-semibold text-gray-700">Step 4: Cart Total & Photo</h3>
+                <p id="max-cart-message" class="text-sm font-semibold text-gray-600"></p>
+                <input type="number" id="total-input" placeholder="Cart Total ($)" step="0.01"
+                       class="w-full px-4 py-3 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-purple-500">
+                <p class="text-sm font-medium text-gray-500">Please upload a screenshot of your cart.</p>
+                <input type="file" id="photo-input" accept="image/*" class="w-full px-4 py-3">
+                <button onclick="nextStep(5)" class="w-full px-6 py-3 bg-purple-600 text-white font-semibold rounded-xl hover:bg-purple-700 transition-all duration-300">Next</button>
+            </div>
+
+            <!-- Step 5: Tip -->
+            <div id="step-5" class="space-y-4 p-5 bg-gray-50 rounded-xl shadow-inner hidden">
+                <h3 class="text-lg font-semibold text-gray-700">Step 5: Tip Amount</h3>
+                <input type="text" id="tip-input" placeholder="e.g., $5.00 or 15%"
+                       class="w-full px-4 py-3 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-purple-500">
+                <button id="submit-order-btn" class="w-full px-6 py-3 bg-green-600 text-white font-semibold rounded-xl hover:bg-green-700 transition-all duration-300">Submit Order</button>
+            </div>
+
+            <p id="form-message" class="text-sm font-medium text-red-600 text-center mt-4"></p>
+        </div>
+    </div>
+</div>
+
+<script>
+    let maxCartValue = 0;
+    const keySection = document.getElementById('key-section');
+    const orderSection = document.getElementById('order-section');
+    const keyInput = document.getElementById('key-input');
+    const validateBtn = document.getElementById('validate-btn');
+    const keyMessage = document.getElementById('key-message');
+    const formMessage = document.getElementById('form-message');
+    const submitOrderBtn = document.getElementById('submit-order-btn');
+    const maxCartMessage = document.getElementById('max-cart-message');
+    
+    // An anonymous user ID for the website
+    const webUserId = `web-${Math.random().toString(36).substring(2, 15)}`;
+
+    validateBtn.addEventListener('click', async () => {
+        const key = keyInput.value.trim();
+        if (key === '') {
+            keyMessage.innerText = "Please enter a key.";
+            return;
+        }
+
+        keyMessage.innerText = "Validating...";
+        validateBtn.disabled = true;
+
+        try {
+            const response = await fetch('/api/validate_key', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ key: key })
+            });
+
+            const result = await response.json();
+            
+            validateBtn.disabled = false;
+            if (result.success) {
+                maxCartValue = result.max_cart;
+                keyMessage.innerText = `Key accepted! Max cart value: $${maxCartValue.toFixed(2)}.`;
+                keySection.classList.add('hidden');
+                orderSection.classList.remove('hidden');
+                document.getElementById('step-1').classList.remove('hidden');
+                maxCartMessage.innerText = `Your key's max limit is: $${maxCartValue.toFixed(2)}`;
+            } else {
+                keyMessage.innerText = result.message;
+            }
+        } catch (error) {
+            validateBtn.disabled = false;
+            keyMessage.innerText = "An error occurred. Please try again.";
+            console.error(error);
+        }
+    });
+
+    function nextStep(step) {
+        // Simple validation for each step
+        const steps = ['restaurant', 'address', 'instructions', 'total', 'tip'];
+        const currentStepIndex = step - 2;
+        if (currentStepIndex >= 0) {
+            const currentInputId = `${steps[currentStepIndex]}-input`;
+            const currentInput = document.getElementById(currentInputId);
+            if (currentInput.value.trim() === '') {
+                formMessage.innerText = `Please fill out the ${steps[currentStepIndex]} field.`;
+                return;
+            }
+        }
+
+        // Handle total input validation
+        if (step === 5) {
+            const totalInput = document.getElementById('total-input');
+            const total = parseFloat(totalInput.value);
+            if (isNaN(total) || total <= 0) {
+                formMessage.innerText = "Please enter a valid cart total.";
+                return;
+            }
+            if (total > maxCartValue) {
+                formMessage.innerText = `Your cart total ($${total.toFixed(2)}) exceeds the max limit of $${maxCartValue.toFixed(2)}.`;
+                return;
+            }
+        }
+        
+        // Hide all steps and show the next one
+        for (let i = 1; i <= 5; i++) {
+            document.getElementById(`step-${i}`).classList.add('hidden');
+        }
+        document.getElementById(`step-${step}`).classList.remove('hidden');
+        formMessage.innerText = '';
+    }
+    
+    submitOrderBtn.addEventListener('click', async () => {
+        const totalInput = document.getElementById('total-input');
+        const photoInput = document.getElementById('photo-input');
+
+        const orderData = {
+            restaurant: document.getElementById('restaurant-input').value,
+            address: document.getElementById('address-input').value,
+            instructions: document.getElementById('instructions-input').value,
+            cart_total: parseFloat(totalInput.value),
+            tip: document.getElementById('tip-input').value,
+            max_cart: maxCartValue,
+            customer_id: webUserId,
+            customer_name: 'Web Customer'
+        };
+
+        if (Object.values(orderData).some(val => !val)) {
+            formMessage.innerText = "Please fill out all fields.";
+            return;
+        }
+
+        formMessage.innerText = "Submitting your order...";
+        submitOrderBtn.disabled = true;
+
+        try {
+            // In a real-world scenario, you would upload the photo first and get a URL.
+            // For this implementation, we'll note that the photo was provided.
+            const hasPhoto = photoInput.files.length > 0;
+            const payload = { ...orderData, has_photo: hasPhoto };
+
+            const response = await fetch('/api/submit_order', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+
+            const result = await response.json();
+            
+            submitOrderBtn.disabled = false;
+            if (result.success) {
+                formMessage.innerText = `✅ Your order has been submitted! Your ticket ID is #${result.ticketId}.`;
+                // Optionally, add a link to the bot here
+                // <a href="https://t.me/your_bot_username">Talk to us on Telegram</a>
+            } else {
+                formMessage.innerText = `Error: ${result.message}`;
+            }
+        } catch (error) {
+            submitOrderBtn.disabled = false;
+            formMessage.innerText = "An error occurred while submitting your order. Please try again.";
+            console.error(error);
+        }
+    });
+
+</script>
+
+</body>
+</html>
+"""
+
+# --- API Endpoints ---
+@app.route('/')
+def index():
+    return render_template_string(HTML_CONTENT)
+
+@app.route('/api/validate_key', methods=['POST'])
+def validate_key():
+    data = request.json
+    key = data.get('key')
+    
+    # Check if the key is in the global dictionary
+    if key in KEYS:
+        max_cart_value = KEYS.pop(key)
+        user_data['keys'] = KEYS
+        save_user_data(user_data)
+        return jsonify({"success": True, "max_cart": max_cart_value})
+    else:
+        return jsonify({"success": False, "message": "Invalid or expired key."})
+
+@app.route('/api/submit_order', methods=['POST'])
+def submit_order():
+    try:
+        order_data = request.json
+        ticket_id = str(random.randint(1000, 9000))
+        while ticket_id in OPEN_TICKETS:
+            ticket_id = str(random.randint(1000, 9000))
+
+        OPEN_TICKETS[ticket_id] = {
+            "customer_id": order_data['customer_id'],
+            "customer_name": order_data['customer_name'],
+            "ticket_data": order_data
+        }
+        user_data['open_tickets'] = OPEN_TICKETS
+        save_user_data(user_data)
+
+        # Notify staff on a separate thread to avoid blocking the web server
+        thread = threading.Thread(target=asyncio.run, args=(notify_staff(ticket_id, order_data),))
+        thread.start()
+
+        return jsonify({"success": True, "ticket_id": ticket_id})
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)})
+
+async def notify_staff(ticket_id, order_data):
+    """Sends a notification to all staff members."""
+    staff_ids = ADMIN_IDS.union(WORKER_IDS)
+    customer_name = html.escape(order_data.get('customer_name', 'N/A'))
+    restaurant = html.escape(order_data.get('restaurant', 'N/A'))
+    address = html.escape(order_data.get('address', 'N/A'))
+    instructions = html.escape(order_data.get('instructions', 'N/A'))
+    tip = html.escape(order_data.get('tip', 'N/A'))
+    cart_total = order_data.get('cart_total')
+    has_photo = order_data.get('has_photo', False)
+
+    ticket_summary = (
+        f"<b>-- NEW WEB TICKET #{ticket_id} --</b>\n\n"
+        f"<b>Customer:</b> {customer_name}\n"
+        f"<b>1. Restaurant:</b> {restaurant}\n"
+        f"<b>2. Cart Total:</b> ${cart_total:.2f}\n"
+        f"<b>3. Address:</b> {address}\n"
+        f"<b>4. Instructions:</b> {instructions}\n"
+        f"<b>5. Tip:</b> {tip}\n"
+        f"<b>Photo Provided:</b> {'Yes' if has_photo else 'No'}\n\n"
+        f"----------------------------------\n"
+        f"Please contact the customer via other means."
+    )
+
+    for staff_id in staff_ids:
+        try:
+            await bot.send_message(chat_id=staff_id, text=ticket_summary, parse_mode=ParseMode.HTML)
+        except Exception as e:
+            print(f"Failed to send ticket to staff {staff_id}: {e}")
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=5000)
+
+# --- Filename: requirements.txt ---
+Flask
+python-telegram-bot
+
+# --- Filename: user_data.json ---
+{
+    "admins": [
+        659937790
+    ],
+    "workers": [],
+    "active_workers": [],
+    "open_tickets": {},
+    "keys": {
+        "A1B2-C3D4": 50.0,
+        "E5F6-G7H8": 100.0
+    },
+    "uber_eats_accounts": {}
+}
